@@ -1,0 +1,97 @@
+volumes:
+  backstop_data:
+
+services:
+  # -------------------------------------------------------------------
+  # SERVICE 1: Generates the reference images and then exits.
+  # -------------------------------------------------------------------
+  reference-generator:
+    image: docker:latest
+    container_name: reference-generator
+    working_dir: /app
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - .:/app
+      - ~/.npmrc:/app/.npmrc:ro
+      - ./backstop_data:/app/backstop_data
+    environment:
+      - APP_HOST=http://mc-app-for-reference:80
+    command: >
+      sh -c "
+        # Exit immediately if a command fails.
+        set -e
+
+        # Install dependencies
+        apk add --no-cache nodejs npm git chromium nss freetype harfbuzz ttf-freefont
+        npm install
+
+        # Clone the repo
+        rm -rf /tmp/webapp && \
+        echo '--- Cloning web app repository... ---' && \
+        git clone --branch main https://github.com/rafaLino/monthly-control.git /tmp/webapp
+
+        # Build the app container
+        echo '--- Building reference app container... ---' && \
+        docker build --network host --secret id=npmrc,src=/app/.npmrc -t webapp-reference /tmp/webapp
+
+        # THIS IS THE CRITICAL FIX: Forcefully remove any old container.
+        echo '--- Cleaning up any old reference container... ---' && \
+        docker rm -f mc-app-for-reference || true
+
+        # Start the new reference container
+        echo '--- Starting reference app container... ---' && \
+        docker run -d --name mc-app-for-reference --network backstop_default webapp-reference
+
+        # Wait and run the reference command
+        echo '--- Waiting for reference app to start... ---' && \
+        sleep 15 && \
+        echo '--- Running backstop reference... ---' && \
+        npm run reference
+
+        # Final cleanup of the container we just used
+        echo '--- Cleaning up this run''s reference container... ---' && \
+        docker stop mc-app-for-reference && docker rm mc-app-for-reference && \
+        echo '--- REFERENCE GENERATION COMPLETE ---'
+      "
+
+  # -------------------------------------------------------------------
+  # SERVICE 2: Your local web app.
+  # -------------------------------------------------------------------
+  mc-app-local:
+    build:
+      context: ../monthly-control
+      dockerfile: Dockerfile
+      secrets:
+        - npmrc
+
+  # -------------------------------------------------------------------
+  # SERVICE 3: Runs the tests.
+  # -------------------------------------------------------------------
+  test-runner:
+    image: docker:latest
+    container_name: test-runner
+    depends_on:
+      reference-generator:
+        condition: service_completed_successfully
+      mc-app-local:
+        condition: service_started
+    working_dir: /app
+    volumes:
+      - .:/app
+      - ./backstop_data:/app/backstop_data
+    environment:
+      - APP_HOST=http://mc-app-local:80
+    command: >
+      sh -c "
+        set -e
+        apk add --no-cache nodejs npm chromium nss freetype harfbuzz ttf-freefont &&
+        npm install &&
+        echo '--- Waiting for local app to fully start... ---' &&
+        sleep 15 &&
+        echo '--- Running backstop test... ---' &&
+        npm run test
+      "
+
+secrets:
+  npmrc:
+    file: ~/.npmrc
